@@ -1,0 +1,306 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ESP32 Gesture Car</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font-family: Arial, Helvetica, sans-serif;
+      background: #101418;
+      color: #f5f7f9;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      background: #101418;
+      display: grid;
+      grid-template-rows: auto 1fr;
+    }
+    header {
+      padding: 14px 16px;
+      border-bottom: 1px solid #2c3942;
+      display: flex;
+      gap: 12px;
+      align-items: center;
+      justify-content: space-between;
+    }
+    h1 {
+      margin: 0;
+      font-size: 18px;
+      letter-spacing: 0;
+    }
+    main {
+      width: min(980px, 100%);
+      margin: 0 auto;
+      padding: 14px;
+      display: grid;
+      gap: 14px;
+    }
+    .camera {
+      position: relative;
+      width: 100%;
+      aspect-ratio: 4 / 3;
+      max-height: 66vh;
+      background: #06080a;
+      border: 1px solid #2c3942;
+      border-radius: 8px;
+      overflow: hidden;
+    }
+    video, canvas {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      transform: scaleX(-1);
+    }
+    .bar, .manual {
+      display: grid;
+      gap: 10px;
+    }
+    .bar {
+      grid-template-columns: 1fr auto;
+      align-items: center;
+    }
+    .manual {
+      grid-template-columns: repeat(5, 1fr);
+    }
+    .status {
+      min-height: 44px;
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: #1f2a31;
+      color: #bde4ff;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+    }
+    button {
+      min-height: 48px;
+      border: 1px solid #40505b;
+      border-radius: 8px;
+      background: #1d272e;
+      color: #f5f7f9;
+      font-size: 15px;
+      font-weight: 700;
+    }
+    button:active { background: #2e4858; }
+    .connect {
+      min-width: 132px;
+      background: #23495a;
+      border-color: #3d7a94;
+    }
+    .stop {
+      background: #5a1f24;
+      border-color: #8e343c;
+    }
+    .note {
+      color: #b8c5cc;
+      font-size: 13px;
+      line-height: 1.45;
+    }
+    @media (max-width: 640px) {
+      .bar { grid-template-columns: 1fr; }
+      .manual { grid-template-columns: repeat(2, 1fr); }
+      .stop { grid-column: span 2; }
+      .connect { width: 100%; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>ESP32 Gesture Car</h1>
+  </header>
+
+  <main>
+    <div class="camera">
+      <video id="video" autoplay playsinline muted></video>
+      <canvas id="canvas"></canvas>
+    </div>
+
+    <div class="bar">
+      <div class="status" id="status">Not connected</div>
+      <button class="connect" id="connectButton">Connect ESP32</button>
+    </div>
+
+    <div class="manual">
+      <button data-command="F">1 Forward</button>
+      <button data-command="B">2 Back</button>
+      <button data-command="L">3 Left</button>
+      <button data-command="R">4 Right</button>
+      <button class="stop" data-command="S">5 Stop</button>
+    </div>
+
+    <div class="note" id="note">
+      Use Android Chrome or Edge. iPhone Safari does not support Web Bluetooth. Press Connect ESP32 first, then allow camera permission.
+    </div>
+  </main>
+
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+  <script>
+    const SERVICE_UUID = '7b2f1b74-8f1d-4d4f-8c18-7a3d7f7b6a10';
+    const COMMAND_UUID = '2d2f88c4-bd2a-4f4a-8c9f-87d79c1c2a11';
+
+    const video = document.getElementById('video');
+    const canvas = document.getElementById('canvas');
+    const ctx = canvas.getContext('2d');
+    const statusBox = document.getElementById('status');
+    const note = document.getElementById('note');
+    const connectButton = document.getElementById('connectButton');
+    const encoder = new TextEncoder();
+
+    let commandCharacteristic = null;
+    let bluetoothDevice = null;
+    let lastCommand = '';
+    let lastSentAt = 0;
+    let stableFingerCount = 0;
+    let stableFrames = 0;
+
+    const fingerCommands = {
+      1: 'F',
+      2: 'B',
+      3: 'L',
+      4: 'R',
+      5: 'S'
+    };
+
+    const commandLabels = {
+      F: 'FORWARD',
+      B: 'BACK',
+      L: 'LEFT',
+      R: 'RIGHT',
+      S: 'STOP'
+    };
+
+    function setStatus(text) {
+      statusBox.textContent = text;
+    }
+
+    async function connectEsp32() {
+      if (!navigator.bluetooth) {
+        note.textContent = 'Web Bluetooth is not available. Use Android Chrome or Edge.';
+        return;
+      }
+
+      try {
+        bluetoothDevice = await navigator.bluetooth.requestDevice({
+          filters: [{ name: 'ESP32_GESTURE_CAR' }],
+          optionalServices: [SERVICE_UUID]
+        });
+        bluetoothDevice.addEventListener('gattserverdisconnected', () => {
+          commandCharacteristic = null;
+          setStatus('Disconnected');
+        });
+
+        const server = await bluetoothDevice.gatt.connect();
+        const service = await server.getPrimaryService(SERVICE_UUID);
+        commandCharacteristic = await service.getCharacteristic(COMMAND_UUID);
+        setStatus('Connected - STOP');
+        await sendCommand('S', true);
+        startCamera();
+      } catch (error) {
+        note.textContent = 'Bluetooth error: ' + error.message;
+      }
+    }
+
+    async function sendCommand(command, force = false) {
+      const now = Date.now();
+      if (!force && command === lastCommand && now - lastSentAt < 350) return;
+      lastCommand = command;
+      lastSentAt = now;
+      setStatus((commandCharacteristic ? 'Connected - ' : 'Not connected - ') + commandLabels[command]);
+
+      if (!commandCharacteristic) return;
+      try {
+        await commandCharacteristic.writeValue(encoder.encode(command));
+      } catch (error) {
+        note.textContent = 'Command failed: ' + error.message;
+      }
+    }
+
+    function countFingers(landmarks) {
+      if (!landmarks) return 0;
+      let fingers = 0;
+      if (landmarks[4].x < landmarks[3].x) fingers++;
+      if (landmarks[8].y < landmarks[6].y) fingers++;
+      if (landmarks[12].y < landmarks[10].y) fingers++;
+      if (landmarks[16].y < landmarks[14].y) fingers++;
+      if (landmarks[20].y < landmarks[18].y) fingers++;
+      return fingers;
+    }
+
+    function onResults(results) {
+      canvas.width = video.videoWidth || canvas.clientWidth;
+      canvas.height = video.videoHeight || canvas.clientHeight;
+      ctx.save();
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+      if (results.multiHandLandmarks && results.multiHandLandmarks.length) {
+        const hand = results.multiHandLandmarks[0];
+        drawConnectors(ctx, hand, HAND_CONNECTIONS, { color: '#3cc7ff', lineWidth: 3 });
+        drawLandmarks(ctx, hand, { color: '#ffffff', lineWidth: 1, radius: 3 });
+
+        const fingers = countFingers(hand);
+        if (fingers === stableFingerCount) {
+          stableFrames++;
+        } else {
+          stableFingerCount = fingers;
+          stableFrames = 1;
+        }
+
+        if (stableFrames >= 5 && fingerCommands[fingers]) {
+          sendCommand(fingerCommands[fingers]);
+        }
+      }
+      ctx.restore();
+    }
+
+    async function startCamera() {
+      if (!window.isSecureContext) {
+        note.textContent = 'Camera needs HTTPS. Publish this page with GitHub Pages.';
+        return;
+      }
+      if (!window.Hands || !window.Camera) {
+        note.textContent = 'Gesture library did not load. Keep mobile internet enabled and refresh.';
+        return;
+      }
+
+      const hands = new Hands({
+        locateFile: file => 'https://cdn.jsdelivr.net/npm/@mediapipe/hands/' + file
+      });
+      hands.setOptions({
+        maxNumHands: 1,
+        modelComplexity: 0,
+        minDetectionConfidence: 0.65,
+        minTrackingConfidence: 0.65
+      });
+      hands.onResults(onResults);
+
+      try {
+        const camera = new Camera(video, {
+          onFrame: async () => {
+            await hands.send({ image: video });
+          },
+          width: 640,
+          height: 480,
+          facingMode: 'user'
+        });
+        await camera.start();
+        note.textContent = 'Gesture control active. 1 forward, 2 back, 3 left, 4 right, 5 stop.';
+      } catch (error) {
+        note.textContent = 'Camera error: ' + error.message;
+      }
+    }
+
+    connectButton.addEventListener('click', connectEsp32);
+    document.querySelectorAll('[data-command]').forEach(button => {
+      button.addEventListener('click', () => sendCommand(button.dataset.command, true));
+    });
+  </script>
+</body>
+</html>
